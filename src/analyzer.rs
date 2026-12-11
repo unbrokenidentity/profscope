@@ -23,6 +23,7 @@ pub struct ThreadReport {
     pub components: Vec<ComponentStats>,
     pub hot_self_functions: Vec<FuncEntry>,
     pub hot_total_functions: Vec<FuncEntry>,
+    pub annotations: Vec<FuncAnnotation>,
     pub top_down_excerpt: String,
     pub bottom_up_excerpt: String,
 }
@@ -38,10 +39,20 @@ pub struct ComponentStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FuncEntry {
+    pub handle: String,
     pub name: String,
     pub component: String,
     pub self_pct: f64,
     pub total_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuncAnnotation {
+    pub handle: String,
+    pub name: String,
+    pub self_pct: f64,
+    pub total_pct: f64,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +61,9 @@ pub struct DiffReport {
     pub after_path: String,
     pub before_target_tail: Option<String>,
     pub after_target_tail: Option<String>,
+    pub before_nps: Option<u64>,
+    pub after_nps: Option<u64>,
+    pub nps_delta_pct: Option<f64>,
     pub thread_name: String,
     pub before_cpu_ms: f64,
     pub after_cpu_ms: f64,
@@ -63,6 +77,9 @@ pub struct ComponentDelta {
     pub before_self: f64,
     pub after_self: f64,
     pub delta_self: f64,
+    pub before_ms: f64,
+    pub after_ms: f64,
+    pub delta_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +88,11 @@ pub struct FuncDelta {
     pub before_self: f64,
     pub after_self: f64,
     pub delta_self: f64,
+}
+
+pub fn is_focused_symbol(raw_name: &str, focus: Option<&str>) -> bool {
+    let comp = extract_component(raw_name, focus, 2);
+    !is_non_app_component(&comp)
 }
 
 pub fn build_report(raw: RawProfileData, opts: &AnalyzeOpts) -> ProfileReport {
@@ -154,13 +176,13 @@ fn analyze_thread(
         let short_name = shorten_symbol(&entry.name);
 
         hot_self.push(FuncEntry {
+            handle: entry.handle.clone(),
             name: short_name.clone(),
             component: comp.clone(),
             self_pct: round2(entry.self_pct),
             total_pct: round2(entry.total_pct),
         });
 
-        // attribute inlined [simd]/[atomic]/[std] leaf time to nearest focused caller when --focus is set
         if focus.is_some() && is_non_app_component(&comp) {
             let attributions = attribute_to_focused_callers(entry, focus, depth);
             let mut attributed_sum = 0.0;
@@ -207,6 +229,7 @@ fn analyze_thread(
                 return None;
             }
             Some(FuncEntry {
+                handle: f.handle,
                 name: shorten_symbol(&f.name),
                 component,
                 self_pct: round2(f.self_pct),
@@ -217,6 +240,20 @@ fn analyze_thread(
     hot_total.sort_by(|a, b| b.total_pct.total_cmp(&a.total_pct));
     hot_total.truncate(20);
 
+    let annotations = dump
+        .annotations
+        .into_iter()
+        .map(|a| FuncAnnotation {
+            handle: a.handle,
+            name: shorten_symbol(&a.name),
+            self_pct: round2(a.self_pct),
+            total_pct: round2(a.total_pct),
+            body: a.body,
+        })
+        .collect();
+
+    let trimmed_top_down = trim_top_down_startup(&dump.top_down_excerpt, focus);
+
     ThreadReport {
         handle: dump.info.handle,
         name: dump.info.name,
@@ -224,9 +261,49 @@ fn analyze_thread(
         components,
         hot_self_functions: hot_self,
         hot_total_functions: hot_total,
-        top_down_excerpt: compress_recursion(&dump.top_down_excerpt, tree_lines),
+        annotations,
+        top_down_excerpt: compress_recursion(&trimmed_top_down, tree_lines),
         bottom_up_excerpt: compress_recursion(&dump.bottom_up_excerpt, tree_lines),
     }
+}
+
+fn trim_top_down_startup(tree: &str, focus: Option<&str>) -> String {
+    static FRAME_RE: OnceLock<Regex> = OnceLock::new();
+    let frame_re = FRAME_RE.get_or_init(|| {
+        Regex::new(r"^(?P<prefix>.*?)f-\d+\.\s+(?P<name>.+?)\s+\[total:").unwrap()
+    });
+
+    let lines: Vec<&str> = tree.lines().collect();
+    let first_frame_idx = lines.iter().position(|l| frame_re.is_match(l));
+    let Some(start_idx) = first_frame_idx else {
+        return tree.to_string();
+    };
+
+    let first_app_idx = lines[start_idx..]
+        .iter()
+        .position(|l| {
+            frame_re
+                .captures(l)
+                .map(|c| is_focused_symbol(&c["name"], focus))
+                .unwrap_or(false)
+        })
+        .map(|rel| start_idx + rel);
+
+    let Some(app_idx) = first_app_idx else {
+        return tree.to_string();
+    };
+
+    if app_idx <= start_idx + 1 {
+        return tree.to_string();
+    }
+
+    let skipped = app_idx - start_idx;
+    let mut out = Vec::with_capacity(lines.len() - skipped + 1);
+    out.extend_from_slice(&lines[..start_idx]);
+    let marker = format!(".. [skipped {skipped} startup/std frames]");
+    out.push(&marker);
+    out.extend_from_slice(&lines[app_idx..]);
+    out.join("\n")
 }
 
 fn attribute_to_focused_callers(
@@ -395,18 +472,23 @@ pub fn diff_reports(
             let a = *a_comps.get(name.as_str()).unwrap_or(&0.0);
             let delta = round2(a - b);
             if delta.abs() >= min_delta {
+                let b_ms = round2(b_thread.cpu_ms * b / 100.0);
+                let a_ms = round2(a_thread.cpu_ms * a / 100.0);
                 Some(ComponentDelta {
                     name,
                     before_self: round2(b),
                     after_self: round2(a),
                     delta_self: delta,
+                    before_ms: b_ms,
+                    after_ms: a_ms,
+                    delta_ms: round2(a_ms - b_ms),
                 })
             } else {
                 None
             }
         })
         .collect();
-    comp_deltas.sort_by(|x, y| y.delta_self.abs().total_cmp(&x.delta_self.abs()));
+    comp_deltas.sort_by(|x, y| y.delta_ms.abs().total_cmp(&x.delta_ms.abs()));
 
     let b_funcs: HashMap<&str, f64> = b_thread
         .hot_self_functions
@@ -448,17 +530,44 @@ pub fn diff_reports(
     func_deltas.sort_by(|x, y| y.delta_self.abs().total_cmp(&x.delta_self.abs()));
     func_deltas.truncate(20);
 
+    let before_nps = before.target_tail.as_deref().and_then(extract_nps);
+    let after_nps = after.target_tail.as_deref().and_then(extract_nps);
+    let nps_delta_pct = match (before_nps, after_nps) {
+        (Some(b), Some(a)) if b > 0 => Some(round2(((a as f64 - b as f64) / b as f64) * 100.0)),
+        _ => None,
+    };
+
     Ok(DiffReport {
         before_path: before.profile_path.clone(),
         after_path: after.profile_path.clone(),
         before_target_tail: before.target_tail.clone(),
         after_target_tail: after.target_tail.clone(),
+        before_nps,
+        after_nps,
+        nps_delta_pct,
         thread_name: a_thread.name.clone(),
         before_cpu_ms: round2(b_thread.cpu_ms),
         after_cpu_ms: round2(a_thread.cpu_ms),
         components: comp_deltas,
         functions: func_deltas,
     })
+}
+
+fn extract_nps(tail: &str) -> Option<u64> {
+    static BENCH_NPS: OnceLock<Regex> = OnceLock::new();
+    static UCI_NPS: OnceLock<Regex> = OnceLock::new();
+    let bench_re = BENCH_NPS.get_or_init(|| Regex::new(r"(?i)\b(\d+)\s+nps\b").unwrap());
+    let uci_re = UCI_NPS.get_or_init(|| Regex::new(r"(?i)\bnps\s+(\d+)\b").unwrap());
+
+    for line in tail.lines().rev() {
+        if let Some(c) = bench_re.captures(line) {
+            return c[1].parse().ok();
+        }
+        if let Some(c) = uci_re.captures(line) {
+            return c[1].parse().ok();
+        }
+    }
+    None
 }
 
 pub fn extract_component(raw_name: &str, focus: Option<&str>, depth: usize) -> String {

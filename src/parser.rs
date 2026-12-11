@@ -10,6 +10,7 @@ pub struct ThreadInfo {
 
 #[derive(Debug, Clone)]
 pub struct FuncSample {
+    pub handle: String,
     pub name: String,
     pub total_pct: f64,
     pub self_pct: f64,
@@ -26,10 +27,20 @@ pub struct BottomUpCaller {
 
 #[derive(Debug, Clone)]
 pub struct BottomUpEntry {
+    pub handle: String,
     pub name: String,
     pub total_pct: f64,
     pub self_pct: f64,
     pub callers: Vec<BottomUpCaller>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawAnnotation {
+    pub handle: String,
+    pub name: String,
+    pub self_pct: f64,
+    pub total_pct: f64,
+    pub body: String,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +50,7 @@ pub struct RawThreadDump {
     pub bottom_up_entries: Vec<BottomUpEntry>,
     pub top_down_excerpt: String,
     pub bottom_up_excerpt: String,
+    pub annotations: Vec<RawAnnotation>,
 }
 
 pub fn parse_threads(info_text: &str) -> Vec<ThreadInfo> {
@@ -65,16 +77,17 @@ pub fn parse_threads(info_text: &str) -> Vec<ThreadInfo> {
 pub fn parse_top_functions(samples_text: &str) -> Vec<FuncSample> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"^\s*f-\d+\.\s+(.+?)\s+-\s+total:\s*(\d+)\s*\(([0-9.]+)%\)").unwrap()
+        Regex::new(r"^\s*(f-\d+)\.\s+(.+?)\s+-\s+total:\s*(\d+)\s*\(([0-9.]+)%\)").unwrap()
     });
 
     let mut out = Vec::new();
     for line in samples_text.lines() {
         if let Some(caps) = re.captures(line) {
             out.push(FuncSample {
-                name: caps[1].trim().to_string(),
-                samples: caps[2].parse().ok(),
-                total_pct: caps[3].parse().unwrap_or(0.0),
+                handle: caps[1].to_string(),
+                name: caps[2].trim().to_string(),
+                samples: caps[3].parse().ok(),
+                total_pct: caps[4].parse().unwrap_or(0.0),
                 self_pct: 0.0,
             });
         }
@@ -86,7 +99,7 @@ pub fn parse_bottom_up(text: &str) -> Vec<BottomUpEntry> {
     static FRAME_RE: OnceLock<Regex> = OnceLock::new();
     let frame_re = FRAME_RE.get_or_init(|| {
         Regex::new(
-            r"^(?P<prefix>.*?)f-\d+\.\s+(?P<name>.+?)\s+\[total:\s*(?P<total>[0-9.]+)%,\s*self:\s*(?P<self>[0-9.]+)%\]",
+            r"^(?P<prefix>.*?)(?P<fid>f-\d+)\.\s+(?P<name>.+?)\s+\[total:\s*(?P<total>[0-9.]+)%,\s*self:\s*(?P<self>[0-9.]+)%\]",
         )
         .unwrap()
     });
@@ -99,12 +112,14 @@ pub fn parse_bottom_up(text: &str) -> Vec<BottomUpEntry> {
         };
 
         let prefix = &caps["prefix"];
+        let fid = caps["fid"].to_string();
         let name = caps["name"].trim().to_string();
         let total_pct: f64 = caps["total"].parse().unwrap_or(0.0);
         let self_pct: f64 = caps["self"].parse().unwrap_or(0.0);
 
         if prefix.is_empty() {
             out.push(BottomUpEntry {
+                handle: fid,
                 name,
                 total_pct,
                 self_pct,

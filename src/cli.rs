@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[command(
     name = "profscope",
     version,
-    about = "Component-level CPU profiler summary for humans and AI agents"
+    about = "Component-level CPU profiler summary"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -77,14 +77,26 @@ pub struct AnalyzeOpts {
     #[arg(long, default_value_t = 1)]
     pub top_threads: usize,
 
-    /// max lines to keep from compressed top down and bottom up call trees
+    /// max lines to keep from compressed top-down and bottom-up call trees
     #[arg(long, default_value_t = 40)]
     pub tree_lines: usize,
+
+    /// number of top hot app functions to annotate with source lines (0 to disable)
+    #[arg(long, default_value_t = 3)]
+    pub annotate: usize,
+
+    /// include assembly instructions alongside source lines in annotations
+    #[arg(long)]
+    pub asm: bool,
+
+    /// max lines per annotated function block
+    #[arg(long, default_value_t = 35)]
+    pub annotate_lines: usize,
 
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Md)]
     pub format: OutputFormat,
 
-    /// report output path
+    /// report output path (defaults to report.md / report.txt)
     #[arg(short = 'r', long = "report-file")]
     pub report_file: Option<PathBuf>,
 

@@ -72,6 +72,10 @@ fn execute_analyze(
         target_tail,
         opts.thread.as_deref(),
         opts.top_threads,
+        opts.focus.as_deref(),
+        opts.annotate,
+        opts.asm,
+        opts.annotate_lines,
     )?;
 
     let report = build_report(raw, opts);

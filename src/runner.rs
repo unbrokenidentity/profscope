@@ -1,7 +1,10 @@
+use crate::analyzer::is_focused_symbol;
 use crate::parser::{
-    parse_bottom_up, parse_threads, parse_top_functions, RawThreadDump, ThreadInfo,
+    parse_bottom_up, parse_threads, parse_top_functions, BottomUpEntry, RawAnnotation,
+    RawThreadDump, ThreadInfo,
 };
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -72,11 +75,16 @@ pub fn record_with_samply(output: &Path, target: &[String]) -> Result<Option<Str
     Ok(extract_tail(&captured_stdout, 3))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn collect_profile(
     profile_path: &Path,
     target_tail: Option<String>,
     thread_override: Option<&str>,
     top_threads: usize,
+    focus: Option<&str>,
+    annotate_count: usize,
+    include_asm: bool,
+    annotate_lines: usize,
 ) -> Result<RawProfileData> {
     if !profile_path.exists() {
         bail!("profile file not found: {}", profile_path.display());
@@ -135,12 +143,27 @@ pub fn collect_profile(
             ],
         )?;
 
+        let bottom_up_entries = parse_bottom_up(&bottom_up_full);
+        let annotations = if annotate_count > 0 {
+            collect_annotations(
+                sid,
+                &bottom_up_entries,
+                focus,
+                annotate_count,
+                include_asm,
+                annotate_lines,
+            )
+        } else {
+            Vec::new()
+        };
+
         dumps.push(RawThreadDump {
             info: th,
             inclusive_funcs: parse_top_functions(&samples_out),
-            bottom_up_entries: parse_bottom_up(&bottom_up_full),
+            bottom_up_entries,
             top_down_excerpt: top_down_full,
             bottom_up_excerpt: bottom_up_full,
+            annotations,
         });
     }
 
@@ -149,6 +172,71 @@ pub fn collect_profile(
         target_tail,
         threads: dumps,
     })
+}
+
+fn collect_annotations(
+    sid: &str,
+    entries: &[BottomUpEntry],
+    focus: Option<&str>,
+    count: usize,
+    include_asm: bool,
+    max_lines: usize,
+) -> Vec<RawAnnotation> {
+    let mode = if include_asm { "all" } else { "src" };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let max_attempts = count * 3;
+
+    let mut candidates: Vec<&BottomUpEntry> = entries
+        .iter()
+        .filter(|e| is_focused_symbol(&e.name, focus))
+        .collect();
+    candidates.sort_by(|a, b| b.self_pct.total_cmp(&a.self_pct));
+
+    for entry in candidates.into_iter().take(max_attempts) {
+        if out.len() >= count {
+            break;
+        }
+        if !seen.insert(entry.handle.clone()) {
+            continue;
+        }
+
+        let res = run_tool(
+            "profiler-cli",
+            &[
+                "function",
+                "annotate",
+                &entry.handle,
+                "--mode",
+                mode,
+                "--context",
+                "2",
+                "--session",
+                sid,
+            ],
+        );
+
+        let body = match res {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                text.lines().take(max_lines).collect::<Vec<_>>().join("\n")
+            }
+            _ => continue,
+        };
+
+        out.push(RawAnnotation {
+            handle: entry.handle.clone(),
+            name: entry.name.clone(),
+            self_pct: entry.self_pct,
+            total_pct: entry.total_pct,
+            body,
+        });
+    }
+
+    out
 }
 
 fn extract_tail(text: &str, max_lines: usize) -> Option<String> {
@@ -217,7 +305,6 @@ fn spawn_command(bin: &str, args: &[&str]) -> Result<Command> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
 
-    // npm installs `profiler-cli.cmd` on Windows, which CreateProcess does not resolve implicitly.
     #[cfg(windows)]
     if !bin.ends_with(".cmd") && !bin.ends_with(".exe") {
         let probe = Command::new(bin).arg("--version").output();

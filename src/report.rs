@@ -53,25 +53,36 @@ fn render_profile_md(report: &ProfileReport) -> String {
         }
 
         let _ = writeln!(out, "\n### Hot Functions (Self %)");
-        let _ = writeln!(out, "| Function | Component | Self % | Total % |");
-        let _ = writeln!(out, "|---|---|---:|---:|");
+        let _ = writeln!(out, "| Handle | Function | Component | Self % | Total % |");
+        let _ = writeln!(out, "|---|---|---|---:|---:|");
         for f in &t.hot_self_functions {
             let _ = writeln!(
                 out,
-                "| `{}` | `{}` | {:.1}% | {:.1}% |",
-                f.name, f.component, f.self_pct, f.total_pct
+                "| `{}` | `{}` | `{}` | {:.1}% | {:.1}% |",
+                f.handle, f.name, f.component, f.self_pct, f.total_pct
             );
         }
 
         if !t.hot_total_functions.is_empty() {
             let _ = writeln!(out, "\n### Top Inclusive Functions (Total %)");
-            let _ = writeln!(out, "| Function | Component | Total % |");
-            let _ = writeln!(out, "|---|---|---:|");
+            let _ = writeln!(out, "| Handle | Function | Component | Total % |");
+            let _ = writeln!(out, "|---|---|---|---:|");
             for f in &t.hot_total_functions {
                 let _ = writeln!(
                     out,
-                    "| `{}` | `{}` | {:.1}% |",
-                    f.name, f.component, f.total_pct
+                    "| `{}` | `{}` | `{}` | {:.1}% |",
+                    f.handle, f.name, f.component, f.total_pct
+                );
+            }
+        }
+
+        if !t.annotations.is_empty() {
+            let _ = writeln!(out, "\n### Hot Source Annotations");
+            for a in &t.annotations {
+                let _ = writeln!(
+                    out,
+                    "\n#### `{}` (`{}` -- self: {:.1}%, total: {:.1}%)\n```text\n{}\n```",
+                    a.name, a.handle, a.self_pct, a.total_pct, a.body
                 );
             }
         }
@@ -128,9 +139,20 @@ fn render_profile_txt(report: &ProfileReport) -> String {
         for f in &t.hot_self_functions {
             let _ = writeln!(
                 out,
-                "  self: {:>5.1}%  total: {:>5.1}%  [{}]  {}",
-                f.self_pct, f.total_pct, f.component, f.name
+                "  {:<7} self: {:>5.1}%  total: {:>5.1}%  [{}]  {}",
+                f.handle, f.self_pct, f.total_pct, f.component, f.name
             );
+        }
+
+        if !t.annotations.is_empty() {
+            let _ = writeln!(out, "\n[Hot Source Annotations]");
+            for a in &t.annotations {
+                let _ = writeln!(
+                    out,
+                    "\n--- {} ({} | self: {:.1}%) ---\n{}",
+                    a.name, a.handle, a.self_pct, a.body
+                );
+            }
         }
 
         if !t.top_down_excerpt.is_empty() {
@@ -153,19 +175,27 @@ fn render_diff_md(diff: &DiffReport) -> String {
         "- Before: `{}` ({:.1} ms)\n- After: `{}` ({:.1} ms, {:+.1} ms)",
         diff.before_path, diff.before_cpu_ms, diff.after_path, diff.after_cpu_ms, cpu_delta
     );
+    if let (Some(bn), Some(an), Some(pct)) = (diff.before_nps, diff.after_nps, diff.nps_delta_pct) {
+        let _ = writeln!(out, "- Speed: `{bn} nps` -> `{an} nps` (**{:+.1}%**)", pct);
+    }
     if let (Some(bt), Some(at)) = (&diff.before_target_tail, &diff.after_target_tail) {
-        let _ = writeln!(out, "- Before output: `{}`\n- After output: `{}`", bt.replace('\n', " | "), at.replace('\n', " | "));
+        let _ = writeln!(
+            out,
+            "- Before output: `{}`\n- After output: `{}`",
+            bt.replace('\n', " | "),
+            at.replace('\n', " | ")
+        );
     }
     out.push('\n');
 
-    let _ = writeln!(out, "## Component Deltas (Self %)");
-    let _ = writeln!(out, "| Component | Before | After | Delta |");
-    let _ = writeln!(out, "|---|---:|---:|---:|");
+    let _ = writeln!(out, "## Component Deltas");
+    let _ = writeln!(out, "| Component | Before % | After % | Delta % | Before ms | After ms | Delta ms |");
+    let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---:|");
     for c in &diff.components {
         let _ = writeln!(
             out,
-            "| `{}` | {:.1}% | {:.1}% | {:+.1}% |",
-            c.name, c.before_self, c.after_self, c.delta_self
+            "| `{}` | {:.1}% | {:.1}% | {:+.1}% | {:.1} | {:.1} | {:+.1} |",
+            c.name, c.before_self, c.after_self, c.delta_self, c.before_ms, c.after_ms, c.delta_ms
         );
     }
 
@@ -193,13 +223,22 @@ fn render_diff_txt(diff: &DiffReport) -> String {
         "DIFF ({}) | {:.1} ms -> {:.1} ms ({:+.1} ms)",
         diff.thread_name, diff.before_cpu_ms, diff.after_cpu_ms, cpu_delta
     );
+    if let (Some(bn), Some(an), Some(pct)) = (diff.before_nps, diff.after_nps, diff.nps_delta_pct) {
+        let _ = writeln!(out, "NPS: {bn} -> {an} ({:+.1}%)", pct);
+    }
 
     let _ = writeln!(out, "\n[Components]");
     for c in &diff.components {
         let _ = writeln!(
             out,
-            "  {:<28} {:>5.1}% -> {:>5.1}% ({:>+6.1}%)",
-            c.name, c.before_self, c.after_self, c.delta_self
+            "  {:<28} {:>5.1}% -> {:>5.1}% ({:>+6.1}%) | {:>6.1}ms -> {:>6.1}ms ({:>+6.1}ms)",
+            c.name,
+            c.before_self,
+            c.after_self,
+            c.delta_self,
+            c.before_ms,
+            c.after_ms,
+            c.delta_ms
         );
     }
 
