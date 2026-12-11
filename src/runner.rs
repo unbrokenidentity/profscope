@@ -33,10 +33,7 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        let _ = run_tool(
-            "profiler-cli",
-            &["stop", "--session", &self.session_id],
-        );
+        let _ = run_tool("profiler-cli", &["stop", "--session", &self.session_id]);
     }
 }
 
@@ -184,8 +181,9 @@ fn collect_annotations(
 ) -> Vec<RawAnnotation> {
     let mode = if include_asm { "all" } else { "src" };
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let max_attempts = count * 3;
+    let mut seen_handles = HashSet::new();
+    let mut seen_sources = HashSet::new();
+    let max_attempts = count * 4;
 
     let mut candidates: Vec<&BottomUpEntry> = entries
         .iter()
@@ -197,7 +195,7 @@ fn collect_annotations(
         if out.len() >= count {
             break;
         }
-        if !seen.insert(entry.handle.clone()) {
+        if !seen_handles.insert(entry.handle.clone()) {
             continue;
         }
 
@@ -216,17 +214,26 @@ fn collect_annotations(
             ],
         );
 
-        let body = match res {
+        let raw_text = match res {
             Ok(output) if output.status.success() => {
                 let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if text.is_empty() {
                     continue;
                 }
-                text.lines().take(max_lines).collect::<Vec<_>>().join("\n")
+                text
             }
             _ => continue,
         };
 
+        if !include_asm {
+            if let Some(src_file) = extract_source_file(&raw_text) {
+                if !seen_sources.insert(src_file) {
+                    continue;
+                }
+            }
+        }
+
+        let body = format_hottest_annotation(&raw_text, max_lines);
         out.push(RawAnnotation {
             handle: entry.handle.clone(),
             name: entry.name.clone(),
@@ -237,6 +244,135 @@ fn collect_annotations(
     }
 
     out
+}
+
+fn extract_source_file(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("Source file:"))
+        .map(|s| s.trim().to_string())
+}
+
+fn format_hottest_annotation(raw: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+
+    let hdr_idx = lines
+        .iter()
+        .position(|l| l.contains("Line") && l.contains("Self") && l.contains("Total"));
+
+    let Some(table_hdr_idx) = hdr_idx else {
+        return lines.into_iter().take(max_lines).collect::<Vec<_>>().join("\n");
+    };
+
+    let hdr_line = lines[table_hdr_idx];
+    let Some(line_col_end) = hdr_line.find("Line").map(|i| i + 4) else {
+        return lines.into_iter().take(max_lines).collect::<Vec<_>>().join("\n");
+    };
+    let Some(self_col_end) = hdr_line.find("Self").map(|i| i + 4) else {
+        return lines.into_iter().take(max_lines).collect::<Vec<_>>().join("\n");
+    };
+    let Some(total_col_end) = hdr_line.find("Total").map(|i| i + 5) else {
+        return lines.into_iter().take(max_lines).collect::<Vec<_>>().join("\n");
+    };
+
+    let sep_idx = lines
+        .iter()
+        .enumerate()
+        .skip(table_hdr_idx + 1)
+        .find(|(_, l)| l.trim_start().starts_with('─') || l.trim_start().starts_with("---"))
+        .map(|(i, _)| i)
+        .unwrap_or(table_hdr_idx);
+
+    let mut header_out: Vec<String> = Vec::new();
+    for line in &lines[..=sep_idx] {
+        let t = line.trim();
+        if t.starts_with("[Thread:")
+            || t.starts_with("Function ")
+            || t.starts_with("Thread:")
+            || t.starts_with("Mode:")
+            || t.starts_with("Showing:")
+            || t.is_empty()
+        {
+            continue;
+        }
+        header_out.push((*line).to_string());
+    }
+
+    let mut hunks: Vec<Hunk> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+
+    for &line in &lines[sep_idx + 1..] {
+        if line.trim() == "..." {
+            if !cur.is_empty() {
+                hunks.push(score_hunk(&cur, line_col_end, self_col_end, total_col_end));
+                cur.clear();
+            }
+        } else {
+            cur.push(line);
+        }
+    }
+    if !cur.is_empty() {
+        hunks.push(score_hunk(&cur, line_col_end, self_col_end, total_col_end));
+    }
+
+    if hunks.is_empty() {
+        return lines.into_iter().take(max_lines).collect::<Vec<_>>().join("\n");
+    }
+
+    hunks.sort_by(|a, b| (b.self_sum, b.total_sum).cmp(&(a.self_sum, a.total_sum)));
+
+    let mut out = header_out;
+    let mut first = true;
+    for hunk in hunks {
+        let extra = hunk.lines.len() + usize::from(!first);
+        if !first && out.len() + extra > max_lines {
+            break;
+        }
+        if !first {
+            out.push("       ...".to_string());
+        }
+        for l in hunk.lines {
+            out.push(l.to_string());
+        }
+        first = false;
+        if out.len() >= max_lines {
+            break;
+        }
+    }
+
+    out.into_iter().take(max_lines).collect::<Vec<_>>().join("\n")
+}
+
+fn score_hunk<'a>(
+    hunk_lines: &[&'a str],
+    line_col_end: usize,
+    self_col_end: usize,
+    total_col_end: usize,
+) -> Hunk<'a> {
+    let mut self_sum = 0u64;
+    let mut total_sum = 0u64;
+
+    for line in hunk_lines {
+        self_sum += parse_col_u64(line, line_col_end, self_col_end);
+        total_sum += parse_col_u64(line, self_col_end, total_col_end);
+    }
+
+    Hunk {
+        self_sum,
+        total_sum,
+        lines: hunk_lines.to_vec(),
+    }
+}
+
+fn parse_col_u64(line: &str, start: usize, end: usize) -> u64 {
+    let slice: String = line.chars().skip(start).take(end.saturating_sub(start)).collect();
+    let cleaned = slice.trim().replace(',', "");
+    cleaned.parse::<u64>().unwrap_or(0)
+}
+
+struct Hunk<'a> {
+    self_sum: u64,
+    total_sum: u64,
+    lines: Vec<&'a str>,
 }
 
 fn extract_tail(text: &str, max_lines: usize) -> Option<String> {
